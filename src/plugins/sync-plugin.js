@@ -974,25 +974,85 @@ const ytextTrans = (ytext) => {
    * @type {Y.Item|null}
    */
   let n = ytext._start
-  const nAttrs = {}
   while (n !== null) {
     if (!n.deleted) {
       if (n.countable && n.content instanceof Y.ContentString) {
         str += n.content.str
-      } else if (n.content instanceof Y.ContentFormat) {
-        nAttrs[n.content.key] = null
       }
     }
     n = n.right
   }
   return {
-    str,
-    nAttrs
+    str
   }
 }
 
 /**
- * @todo test this more
+ * @param {any} l
+ * @param {any} r
+ * @return {boolean}
+ */
+const equalAttrValue = (l, r) => {
+  const a = l === undefined ? null : l
+  const b = r === undefined ? null : r
+  return a === b || (isObject(a) && isObject(b) && equalAttrs(a, b))
+}
+
+/**
+ * Lists the formatting of a text as runs of [length, attributes].
+ *
+ * @param {Array<{ insert: any, attributes?: Object<string,any> }>} delta
+ * @return {Array<{ length: number, attributes: Object<string,any> }>}
+ */
+const deltaToRuns = (delta) =>
+  delta.map((d) => ({
+    length: typeof d.insert === 'string' ? d.insert.length : 1,
+    attributes: d.attributes || {}
+  }))
+
+/**
+ * The attributes that differ between the current and the target formatting,
+ * with null for the ones to remove. `ychange` is left out: it only exists
+ * while a snapshot is rendered.
+ *
+ * @param {Object<string,any>} current
+ * @param {Object<string,any>} target
+ * @return {Object<string,any>|null}
+ */
+const changedAttributes = (current, target) => {
+  /**
+   * @type {Object<string,any>|null}
+   */
+  let changes = null
+  const keys = new Set([...Object.keys(current), ...Object.keys(target)])
+  keys.forEach((key) => {
+    if (key === 'ychange' || equalAttrValue(current[key], target[key])) {
+      return
+    }
+    changes = changes || {}
+    changes[key] = target[key] === undefined ? null : target[key]
+  })
+  return changes
+}
+
+/**
+ * @param {Object<string,any>} a
+ * @param {Object<string,any>} b
+ * @return {boolean}
+ */
+const sameChanges = (a, b) => {
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length &&
+    keys.every((key) => key in b && equalAttrValue(a[key], b[key]))
+}
+
+/**
+ * Updates a Y.Text to match the prosemirror text nodes.
+ *
+ * Only the ranges whose marks changed are formatted, and only with the
+ * attributes that changed. Reapplying the formatting of the whole text made
+ * Yjs recreate the format items of every mark in it, so an update that only
+ * added a mark also deleted and inserted format items of other marks.
  *
  * @param {Y.Text} ytext
  * @param {Array<any>} ptexts
@@ -1000,10 +1060,10 @@ const ytextTrans = (ytext) => {
  */
 const updateYText = (ytext, ptexts, mapping) => {
   mapping.set(ytext, ptexts)
-  const { nAttrs, str } = ytextTrans(ytext)
+  const { str } = ytextTrans(ytext)
   const content = ptexts.map((p) => ({
     insert: /** @type {any} */ (p).text,
-    attributes: Object.assign({}, nAttrs, marksToAttributes(p.marks))
+    attributes: marksToAttributes(p.marks)
   }))
   const { insert, remove, index } = simpleDiff(
     str,
@@ -1011,9 +1071,47 @@ const updateYText = (ytext, ptexts, mapping) => {
   )
   ytext.delete(index, remove)
   ytext.insert(index, insert)
-  ytext.applyDelta(
-    content.map((c) => ({ retain: c.insert.length, attributes: c.attributes }))
-  )
+  const current = deltaToRuns(ytext.toDelta())
+  const target = content.map((c) => ({ length: c.insert.length, attributes: c.attributes }))
+  /**
+   * @type {Array<{ index: number, length: number, changes: Object<string,any> }>}
+   */
+  const formats = []
+  let pos = 0
+  let ci = 0
+  let ti = 0
+  let cOffset = 0
+  let tOffset = 0
+  while (ci < current.length && ti < target.length) {
+    const c = current[ci]
+    const t = target[ti]
+    const length = math.min(c.length - cOffset, t.length - tOffset)
+    if (length > 0) {
+      const changes = changedAttributes(c.attributes, t.attributes)
+      const last = formats[formats.length - 1]
+      if (changes !== null) {
+        if (last && last.index + last.length === pos && sameChanges(last.changes, changes)) {
+          last.length += length
+        } else {
+          formats.push({ index: pos, length, changes })
+        }
+      }
+    }
+    pos += length
+    cOffset += length
+    tOffset += length
+    if (cOffset >= c.length) {
+      ci++
+      cOffset = 0
+    }
+    if (tOffset >= t.length) {
+      ti++
+      tOffset = 0
+    }
+  }
+  formats.forEach(({ index, length, changes }) => {
+    ytext.format(index, length, changes)
+  })
 }
 
 const marksToAttributes = (marks) => {

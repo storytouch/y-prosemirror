@@ -11,6 +11,7 @@ import {
   redo,
   undo,
   yDocToProsemirrorJSON,
+  yXmlFragmentToProseMirrorRootNode,
   ySyncPlugin,
   ySyncPluginKey,
   yUndoPlugin,
@@ -452,6 +453,114 @@ export const testAddToHistoryIgnore = (_tc) => {
   )
 }
 
+/**
+ * The format items an update writes and deletes, as `key` lists.
+ *
+ * @param {Uint8Array} update
+ * @param {Y.Doc} ydoc a doc without gc that holds the deleted items
+ */
+const formatKeysOf = (update, ydoc) => {
+  const { structs, ds } = Y.decodeUpdate(update)
+  const inserted = new Set()
+  structs.forEach((struct) => {
+    const content = /** @type {any} */ (struct).content
+    inserted.add(content instanceof Y.ContentFormat ? content.key : content.constructor.name)
+  })
+  const deleted = new Set()
+  ds.clients.forEach((ranges, client) => {
+    const items = ydoc.store.clients.get(client) || []
+    ranges.forEach((range) => {
+      items.forEach((item) => {
+        if (item.id.clock < range.clock + range.len && range.clock < item.id.clock + item.length) {
+          const content = /** @type {any} */ (item).content
+          deleted.add(content instanceof Y.ContentFormat ? content.key : content.constructor.name)
+        }
+      })
+    })
+  })
+  return { inserted: Array.from(inserted).sort(), deleted: Array.from(deleted).sort() }
+}
+
+/**
+ * Adding or removing a mark writes only format items of that mark, even over
+ * text that carries other marks. It used to reformat the whole text, which
+ * deleted and recreated the format items of every other mark in it.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testFormatOnlyChangedMarks = (_tc) => {
+  const ydoc = new Y.Doc({ gc: false })
+  const view = createNewProsemirrorViewWithSchema(ydoc, schema)
+  const strong = schema.mark('strong')
+  const em = schema.mark('em')
+  view.dispatch(view.state.tr.insert(0, schema.node('paragraph', undefined, [
+    schema.text('Hello '),
+    schema.text('brave', [strong]),
+    schema.text(' new ', [strong, em]),
+    schema.text('world', [em])
+  ])))
+  /**
+   * @type {Array<Uint8Array>}
+   */
+  const updates = []
+  ydoc.on('update', (update) => updates.push(update))
+  /**
+   * @param {function(any):any} change
+   */
+  const keysOf = (change) => {
+    updates.length = 0
+    view.dispatch(change(view.state.tr))
+    return formatKeysOf(Y.mergeUpdates(updates), ydoc)
+  }
+  const size = view.state.doc.content.size
+  const link = schema.mark('link', { href: 'https://example.com' })
+  t.compare(keysOf((tr) => tr.addMark(3, 15, link)), { inserted: ['link'], deleted: [] })
+  t.compare(keysOf((tr) => tr.addMark(1, size - 1, schema.mark('link', { href: 'https://example.org' }))), { inserted: ['link'], deleted: ['link'] })
+  t.compare(keysOf((tr) => tr.removeMark(1, size - 1, schema.marks.link)), { inserted: [], deleted: ['link'] })
+  t.compare(keysOf((tr) => tr.removeMark(8, 10, schema.marks.strong)), { inserted: ['strong'], deleted: [] })
+  const rendered = yXmlFragmentToProseMirrorRootNode(ydoc.get('prosemirror', Y.XmlFragment), schema)
+  t.compare(rendered.toJSON(), view.state.doc.toJSON())
+}
+
+/**
+ * Undoing and redoing a mark touches only that mark's format items, and a
+ * second doc that receives the updates converges.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testUndoRedoOfMarkTouchesOnlyThatMark = (_tc) => {
+  const ydoc = new Y.Doc({ gc: false })
+  const peer = new Y.Doc({ gc: false })
+  ydoc.on('update', (update) => Y.applyUpdate(peer, update))
+  const view = createNewProsemirrorViewWithSchema(ydoc, schema, true)
+  const strong = schema.mark('strong')
+  view.dispatch(view.state.tr.insert(0, schema.node('paragraph', undefined, [
+    schema.text('Hello '),
+    schema.text('brave new', [strong]),
+    schema.text(' world')
+  ])).setMeta('addToHistory', false))
+  /**
+   * @type {Array<Uint8Array>}
+   */
+  const updates = []
+  ydoc.on('update', (update) => updates.push(update))
+  /**
+   * @param {function():void} change
+   */
+  const keysOf = (change) => {
+    updates.length = 0
+    change()
+    return formatKeysOf(Y.mergeUpdates(updates), ydoc)
+  }
+  const link = schema.mark('link', { href: 'https://example.com' })
+  t.compare(keysOf(() => view.dispatch(view.state.tr.addMark(4, 14, link))), { inserted: ['link'], deleted: [] })
+  t.compare(keysOf(() => undo(view.state)), { inserted: [], deleted: ['link'] })
+  t.compare(keysOf(() => redo(view.state)), { inserted: ['link'], deleted: [] })
+  const rendered = yXmlFragmentToProseMirrorRootNode(peer.get('prosemirror', Y.XmlFragment), schema)
+  t.compare(toComparableJSON(rendered), toComparableJSON(view.state.doc))
+  t.assert(view.state.doc.rangeHasMark(4, 14, schema.marks.link), 'the redone mark is back')
+}
+
 const createNewProsemirrorViewWithSchema = (y, schema, undoManager = false) => {
   const view = new EditorView(null, {
     // @ts-ignore
@@ -484,7 +593,36 @@ const marksChoices = [
   []
 ]
 
+const markChoices = [
+  () => schema.mark('strong'),
+  () => schema.mark('em'),
+  /**
+   * @param {prng.PRNG} gen
+   */
+  (gen) => schema.mark('link', { href: prng.oneOf(gen, ['https://a.example', 'https://b.example']) })
+]
+
 const pmChanges = [
+  /**
+   * @param {Y.Doc} y
+   * @param {prng.PRNG} gen
+   * @param {EditorView} p
+   */
+  (_y, gen, p) => { // add mark
+    const from = prng.int32(gen, 0, p.state.doc.content.size)
+    const to = prng.int32(gen, from, p.state.doc.content.size)
+    p.dispatch(p.state.tr.addMark(from, to, prng.oneOf(gen, markChoices)(gen)))
+  },
+  /**
+   * @param {Y.Doc} y
+   * @param {prng.PRNG} gen
+   * @param {EditorView} p
+   */
+  (_y, gen, p) => { // remove mark
+    const from = prng.int32(gen, 0, p.state.doc.content.size)
+    const to = prng.int32(gen, from, p.state.doc.content.size)
+    p.dispatch(p.state.tr.removeMark(from, to, prng.oneOf(gen, [schema.marks.strong, schema.marks.em, schema.marks.link])))
+  },
   /**
    * @param {Y.Doc} y
    * @param {prng.PRNG} gen
@@ -582,10 +720,29 @@ const pmChanges = [
 /**
  * @param {any} result
  */
+/**
+ * Through JSON: keys whose value is undefined, which mark attributes may
+ * carry, are not part of the document.
+ *
+ * @param {any} node
+ */
+const toComparableJSON = (node) => JSON.parse(JSON.stringify(node.toJSON()))
+
 const checkResult = (result) => {
+  // compare() of the yjs test helper appends a doc without a view to users
+  const users = result.users || []
+  result.testObjects.forEach((/** @type {EditorView} */ view, /** @type {number} */ i) => {
+    if (!users[i]) return
+    const fragment = users[i].get('prosemirror', Y.XmlFragment)
+    // an empty fragment is shown as the schema's default empty document
+    const rendered = fragment.length > 0
+      ? yXmlFragmentToProseMirrorRootNode(fragment, schema)
+      : schema.topNodeType.createAndFill()
+    t.compare(toComparableJSON(rendered), toComparableJSON(view.state.doc))
+  })
   for (let i = 1; i < result.testObjects.length; i++) {
-    const p1 = result.testObjects[i - 1].state.doc.toJSON()
-    const p2 = result.testObjects[i].state.doc.toJSON()
+    const p1 = toComparableJSON(result.testObjects[i - 1].state.doc)
+    const p2 = toComparableJSON(result.testObjects[i].state.doc)
     t.compare(p1, p2)
   }
 }
