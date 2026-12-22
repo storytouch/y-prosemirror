@@ -522,6 +522,45 @@ export const testFormatOnlyChangedMarks = (_tc) => {
   t.compare(rendered.toJSON(), view.state.doc.toJSON())
 }
 
+/**
+ * Undoing and redoing a mark touches only that mark's format items, and a
+ * second doc that receives the updates converges.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testUndoRedoOfMarkTouchesOnlyThatMark = (_tc) => {
+  const ydoc = new Y.Doc({ gc: false })
+  const peer = new Y.Doc({ gc: false })
+  ydoc.on('update', (update) => Y.applyUpdate(peer, update))
+  const view = createNewProsemirrorViewWithSchema(ydoc, schema, true)
+  const strong = schema.mark('strong')
+  view.dispatch(view.state.tr.insert(0, schema.node('paragraph', undefined, [
+    schema.text('Hello '),
+    schema.text('brave new', [strong]),
+    schema.text(' world')
+  ])).setMeta('addToHistory', false))
+  /**
+   * @type {Array<Uint8Array>}
+   */
+  const updates = []
+  ydoc.on('update', (update) => updates.push(update))
+  /**
+   * @param {function():void} change
+   */
+  const keysOf = (change) => {
+    updates.length = 0
+    change()
+    return formatKeysOf(Y.mergeUpdates(updates), ydoc)
+  }
+  const link = schema.mark('link', { href: 'https://example.com' })
+  t.compare(keysOf(() => view.dispatch(view.state.tr.addMark(4, 14, link))), { inserted: ['link'], deleted: [] })
+  t.compare(keysOf(() => undo(view.state)), { inserted: [], deleted: ['link'] })
+  t.compare(keysOf(() => redo(view.state)), { inserted: ['link'], deleted: [] })
+  const rendered = yXmlFragmentToProseMirrorRootNode(peer.get('prosemirror', Y.XmlFragment), schema)
+  t.compare(toComparableJSON(rendered), toComparableJSON(view.state.doc))
+  t.assert(view.state.doc.rangeHasMark(4, 14, schema.marks.link), 'the redone mark is back')
+}
+
 const createNewProsemirrorViewWithSchema = (y, schema, undoManager = false) => {
   const view = new EditorView(null, {
     // @ts-ignore
